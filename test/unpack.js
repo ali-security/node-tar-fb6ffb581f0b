@@ -4435,25 +4435,13 @@ t.test('GHSA-8qq5-rm4j-mr97 drive and UNC rooted linkpaths on windows', t => {
 // target they are given, so a symbolic link anywhere along the linkpath of
 // a link entry makes the new link point at a file outside the extraction
 // target, even though the linkpath holds no '..' or root for the linkpath
-// sanitizer to catch.  'a/b/up' -> '../..' is the extraction target, so
-// 'a/b/escape' -> 'up/..' is its parent, where 'exploited-file' lives.
+// sanitizer to catch.  'a/b/escape' -> '../../..' is the parent of the
+// extraction target, where 'exploited-file' lives.
 t.test('no linking through a symlink', t => {
   const types = ['Link', 'SymbolicLink']
   for (const type of types) {
     t.test(type, t => {
       const exploit = makeTar([
-        {
-          type: 'SymbolicLink',
-          path: 'a/b/up',
-          linkpath: '../..',
-          mode: 0o755,
-        },
-        {
-          type: 'SymbolicLink',
-          path: 'a/b/escape',
-          linkpath: 'up/..',
-          mode: 0o755,
-        },
         {
           type,
           path: 'exploit',
@@ -4463,11 +4451,17 @@ t.test('no linking through a symlink', t => {
         '',
         '',
       ])
-      // extract into 'x', so that the chain lands on the testdir
-      const setup = t => path.resolve(t.testdir({
-        x: {},
-        'exploited-file': 'original content',
-      }), 'x')
+      // extract into 'x', so that the symlink lands on the testdir
+      const setup = t => {
+        const cwd = path.resolve(t.testdir({
+          x: { a: { b: {} } },
+          'exploited-file': 'original content',
+        }), 'x')
+        // An archive cannot make a symlink that leaves the
+        // directory, so this one is on disk before the extraction.
+        fs.symlinkSync('../../..', cwd + '/a/b/escape', 'junction')
+        return cwd
+      }
       const check = t => {
         fs.writeFileSync(t.testdirName + '/x/exploit', 'pwned')
         t.equal(
@@ -4506,30 +4500,31 @@ t.test('no linking through a symlink', t => {
 
 const SYMLINK_ERROR = 'TAR_SYMLINK_ERROR: Cannot extract through symbolic link'
 
-// the same chain, checked for the warnings in the default mode and the
-// errors in strict mode.  The symbolic links themselves are still created,
-// only linking *through* one is refused.
+// a chain of symbolic links, checked for the warnings in the default mode
+// and the errors in strict mode.  'a/b/up' -> '../..' is the extraction
+// target, so 'a/b/escape' -> 'up/..' is its parent.  The symbolic links
+// themselves are still there, only linking *through* one is refused.
 t.test('no linking through a symlink chain made by the archive', t => {
   const VICTIM = 'original content'
 
   // the extraction target is 'x', and the file the archive is after sits
   // beside it, one level above the extraction target
-  const setup = t => t.testdir({
-    x: {},
-    'exploited-file': VICTIM,
-  })
+  const setup = t => {
+    const root = t.testdir({
+      x: { a: { b: {} } },
+      'exploited-file': VICTIM,
+    })
+    // An archive cannot make a symlink with a '..' after a named part,
+    // so the second link of the chain is on disk before the extraction.
+    fs.symlinkSync('up/..', root + '/x/a/b/escape', 'junction')
+    return root
+  }
 
   const exploit = type => makeTar([
     {
       type: 'SymbolicLink',
       path: 'a/b/up',
       linkpath: '../..',
-      mode: 0o755,
-    },
-    {
-      type: 'SymbolicLink',
-      path: 'a/b/escape',
-      linkpath: 'up/..',
       mode: 0o755,
     },
     {
@@ -4547,7 +4542,7 @@ t.test('no linking through a symlink chain made by the archive', t => {
     t.equal(fs.lstatSync(cwd + '/a/b/up').isSymbolicLink(), true,
       'the first symbolic link of the chain is still created')
     t.equal(fs.lstatSync(cwd + '/a/b/escape').isSymbolicLink(), true,
-      'the second symbolic link of the chain is still created')
+      'the second symbolic link of the chain is left alone')
     // windows resolves the '..' in a symbolic link target by name, so the
     // chain only leads out of the extraction target on posix systems
     if (!isWindows) {
@@ -4630,10 +4625,16 @@ t.test('no linking through a symlink chain made by the archive', t => {
 // 'a/b/escape' -> 'c/up/../..' is the parent of the extraction target.
 t.test('no linking through the advisory symlink chain', t => {
   const VICTIM = 'original content'
-  const setup = t => t.testdir({
-    x: {},
-    'exploited-file': VICTIM,
-  })
+  const setup = t => {
+    const root = t.testdir({
+      x: { a: { b: {} } },
+      'exploited-file': VICTIM,
+    })
+    // An archive cannot make a symlink with a '..' after a named part,
+    // so the second link of the chain is on disk before the extraction.
+    fs.symlinkSync('c/up/../..', root + '/x/a/b/escape', 'junction')
+    return root
+  }
 
   const types = ['Link', 'SymbolicLink']
   types.forEach(type => {
@@ -4643,11 +4644,6 @@ t.test('no linking through the advisory symlink chain', t => {
           type: 'SymbolicLink',
           path: 'a/b/c/up',
           linkpath: '../..',
-        },
-        {
-          type: 'SymbolicLink',
-          path: 'a/b/escape',
-          linkpath: 'c/up/../..',
         },
         {
           type: type,
