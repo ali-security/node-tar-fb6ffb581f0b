@@ -3607,6 +3607,7 @@ t.test('GHSA-qffp-2rhf-9h96 drive-relative .. escape', t => {
       ['TAR_ENTRY_ERROR', "path contains '..'", 'C:../escape'],
       ['TAR_ENTRY_ERROR', "path contains '..'", 'c:../escape-bs'],
       ['TAR_ENTRY_INFO', 'stripping C: from absolute path', 'foo'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'sym'],
     ])
 
     // the drive-relative hardlinks were not created
@@ -3625,7 +3626,6 @@ t.test('GHSA-qffp-2rhf-9h96 drive-relative .. escape', t => {
       'c-hard',
       'foo',
       'ok-hard',
-      'sym',
       'target',
       'x-hard',
     ])
@@ -3634,8 +3634,103 @@ t.test('GHSA-qffp-2rhf-9h96 drive-relative .. escape', t => {
     t.equal(fs.readFileSync(path.resolve(out, 'foo'), 'utf8'), 'f')
     // hardlinks without .. are still extracted
     t.equal(fs.readFileSync(path.resolve(out, 'ok-hard'), 'utf8'), 't')
-    // symlinks with .. in the linkpath are still allowed
-    t.ok(fs.lstatSync(path.resolve(out, 'sym')).isSymbolicLink(),
+    // drive-relative symlinks escaping the extraction dir are not created
+    t.throws(() => fs.lstatSync(path.resolve(out, 'sym')),
+      'escaping symlink not created')
+    t.end()
+  }
+
+  t.test('async', t => {
+    const { dir, out } = setup(t)
+    const warnings = []
+    new Unpack({
+      cwd: out,
+      onwarn: onwarn(warnings),
+    }).on('close', () => check(t, dir, out, warnings)).end(data)
+  })
+
+  t.test('sync', t => {
+    const { dir, out } = setup(t)
+    const warnings = []
+    new UnpackSync({
+      cwd: out,
+      onwarn: onwarn(warnings),
+    }).end(data)
+    check(t, dir, out, warnings)
+  })
+
+  t.end()
+})
+
+t.test('CVE-2026-31802 rooted symlink linkpath escape', t => {
+  // symlink targets with a drive or absolute root are checked by the '..'
+  // parts left once the root is stripped, so `C:../../../target.txt` from
+  // `a/b/l` cannot point outside the extraction dir.
+  const data = makeTar([
+    {
+      type: 'SymbolicLink',
+      path: 'a/b/l',
+      linkpath: 'C:../../../target.txt',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'a/winrootdotsescapelink',
+      linkpath: 'c:..\\..\\..\\..\\foo\\bar',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'x',
+      linkpath: 'c:..',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'absdots',
+      linkpath: '/../../../foo/bar',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'a/b/ok',
+      linkpath: 'c:../x',
+    },
+    '',
+    '',
+  ])
+
+  const setup = t => {
+    const dir = t.testdir({ 'target.txt': 'ORIGINAL', out: {} })
+    const out = path.resolve(dir, 'out')
+    return { dir, out }
+  }
+
+  const onwarn = warnings => (c, w, { entry }) =>
+    warnings.push([c, w, entry.path.replace(/\\/g, '/')])
+
+  const check = (t, dir, out, warnings) => {
+    t.strictSame(warnings, [
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'a/b/l'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+        'a/winrootdotsescapelink'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'x'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'absdots'],
+    ])
+
+    // the escaping symlinks were not created
+    t.throws(() => fs.lstatSync(path.resolve(out, 'a/b/l')),
+      'escaping symlink is not created')
+    t.throws(() => fs.lstatSync(path.resolve(out, 'a/winrootdotsescapelink')),
+      'escaping symlink is not created')
+    t.throws(() => fs.lstatSync(path.resolve(out, 'x')),
+      'escaping symlink is not created')
+    t.throws(() => fs.lstatSync(path.resolve(out, 'absdots')),
+      'escaping symlink is not created')
+
+    // writing to the extracted entry location must not reach the target
+    fs.writeFileSync(path.resolve(out, 'a/b/l'), 'PWNED')
+    t.equal(fs.readFileSync(path.resolve(dir, 'target.txt'), 'utf8'),
+      'ORIGINAL')
+
+    // rooted symlinks whose '..' parts stay inside are still extracted
+    t.ok(fs.lstatSync(path.resolve(out, 'a/b/ok')).isSymbolicLink(),
       'symlink created')
     t.end()
   }
@@ -3657,6 +3752,23 @@ t.test('GHSA-qffp-2rhf-9h96 drive-relative .. escape', t => {
       onwarn: onwarn(warnings),
     }).end(data)
     check(t, dir, out, warnings)
+  })
+
+  t.test('preservePaths keeps every symlink', t => {
+    const { out } = setup(t)
+    const warnings = []
+    new UnpackSync({
+      cwd: out,
+      preservePaths: true,
+      onwarn: onwarn(warnings),
+    }).end(data)
+    t.strictSame(warnings, [])
+    for (const p of ['a/b/l', 'a/winrootdotsescapelink', 'x', 'absdots',
+      'a/b/ok']) {
+      t.ok(fs.lstatSync(path.resolve(out, p)).isSymbolicLink(),
+        `${p} symlink created`)
+    }
+    t.end()
   })
 
   t.end()
