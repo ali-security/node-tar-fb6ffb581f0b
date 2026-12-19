@@ -3300,7 +3300,8 @@ t.test('excessively deep subfolder nesting', async t => {
 
 t.test('GHSA-34x7-hfp2-rc4v hardlink .. escape', t => {
   // Hardlinks with '..' in linkpath should be rejected
-  // Symlinks with '..' are allowed (for valid relative symlinks)
+  // Symlinks with '..' are allowed (for valid relative symlinks), as long
+  // as they stay inside the extraction dir, so the symlink is in a subdir.
   const dir = t.testdir()
   const out = path.resolve(dir, 'out')
   const secretFile = path.resolve(dir, 'secret.txt')
@@ -3325,7 +3326,7 @@ t.test('GHSA-34x7-hfp2-rc4v hardlink .. escape', t => {
       linkpath: '../../secret.txt',
     },
     {
-      path: 'valid_sym',
+      path: 'sub/valid_sym',
       type: 'SymbolicLink',
       linkpath: '../secret.txt',
     },
@@ -3353,7 +3354,7 @@ t.test('GHSA-34x7-hfp2-rc4v hardlink .. escape', t => {
       t.equal(fs.readFileSync(secretFile, 'utf8'), 'ORIGINAL DATA')
 
       // Symlink with .. should be allowed (relative symlinks are valid)
-      const symPath = path.resolve(asyncOut, 'valid_sym')
+      const symPath = path.resolve(asyncOut, 'sub/valid_sym')
       t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
       t.equal(normPath(fs.readlinkSync(symPath)), '../secret.txt')
 
@@ -3382,7 +3383,7 @@ t.test('GHSA-34x7-hfp2-rc4v hardlink .. escape', t => {
     t.equal(fs.readFileSync(secretFile, 'utf8'), 'ORIGINAL DATA')
 
     // Symlink with .. should be allowed (relative symlinks are valid)
-    const symPath = path.resolve(syncOut, 'valid_sym')
+    const symPath = path.resolve(syncOut, 'sub/valid_sym')
     t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
     t.equal(normPath(fs.readlinkSync(symPath)), '../secret.txt')
 
@@ -3713,6 +3714,8 @@ t.test('CVE-2026-31802 rooted symlink linkpath escape', t => {
         'a/winrootdotsescapelink'],
       ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'x'],
       ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'absdots'],
+      // the root is stripped off of a linkpath that stays inside
+      ['TAR_ENTRY_INFO', 'stripping c: from absolute linkpath', 'a/b/ok'],
     ])
 
     // the escaping symlinks were not created
@@ -4005,4 +4008,425 @@ t.test('aborting disposes the decompressor so it stops expanding', {
     )
     t.end()
   }, 500)
+})
+
+// GHSA-8qq5-rm4j-mr97: only entry.path used to be checked for an absolute
+// root.  The linkpath of a link entry lands on the file system just the
+// same: a hard link's linkpath is resolved with path.resolve(cwd, linkpath),
+// which ignores cwd entirely when the linkpath is absolute, and a symbolic
+// link's linkpath is handed to fs.symlink() verbatim, so either one could be
+// pointed at anywhere on the system.
+t.test('GHSA-8qq5-rm4j-mr97 linkpath sanitization', {
+  skip: isWindows && 'symlinks not fully supported',
+}, t => {
+  const dir = t.testdir()
+  const secret = path.resolve(dir, 'secret.txt')
+  const SECRET = 'ORIGINAL DATA'
+  const targetSym = '/some/absolute/path'
+
+  // the absolute linkpath goes in a pax header as well, so that it is not
+  // truncated to 100 bytes when the test runs in a deeply nested dir.
+  const data = makeTar([
+    new Pax({ path: 'exploit_hard', linkpath: secret }).encode(),
+    {
+      path: 'exploit_hard',
+      type: 'Link',
+      size: 0,
+      linkpath: secret,
+    },
+    {
+      path: 'exploit_sym',
+      type: 'SymbolicLink',
+      size: 0,
+      linkpath: targetSym,
+    },
+    '',
+    '',
+  ])
+
+  const setup = leg => {
+    const cwd = path.resolve(dir, leg)
+    mkdirp.sync(cwd)
+    fs.writeFileSync(secret, SECRET)
+    return cwd
+  }
+
+  const check = (t, cwd, warnings) => {
+    // the root came off the absolute hard link target, so it can only ever
+    // resolve inside cwd, where there is nothing to link to.
+    t.throws(() => fs.lstatSync(cwd + '/exploit_hard'), { code: 'ENOENT' },
+      'no hard link made to the absolute path outside cwd')
+    // writing where the hard link would have been must not reach the file
+    // that it was aimed at.
+    fs.writeFileSync(cwd + '/exploit_hard', 'OVERWRITTEN')
+    t.equal(fs.readFileSync(secret, 'utf8'), SECRET,
+      'hardlink should not point to secret file')
+
+    t.equal(fs.lstatSync(cwd + '/exploit_sym').isSymbolicLink(), true,
+      'symlink with an absolute target is still created')
+    const target = fs.readlinkSync(cwd + '/exploit_sym')
+    t.not(target, targetSym, 'symlink should not point to absolute path')
+    t.equal(target, 'some/absolute/path', 'symlink target is relativized')
+
+    t.strictSame(warnings.filter(w => w[0] === 'TAR_ENTRY_INFO'), [
+      ['TAR_ENTRY_INFO', 'stripping / from absolute linkpath', secret],
+      ['TAR_ENTRY_INFO', 'stripping / from absolute linkpath', targetSym],
+    ])
+    t.end()
+  }
+
+  t.test('async', t => {
+    const cwd = setup('async')
+    const warnings = []
+    new Unpack({
+      cwd,
+      preservePaths: false,
+      onwarn: (c, w, d) => warnings.push([c, w, d.linkpath]),
+    }).on('close', () => check(t, cwd, warnings)).end(data)
+  })
+
+  t.test('sync', t => {
+    const cwd = setup('sync')
+    const warnings = []
+    new UnpackSync({
+      cwd,
+      preservePaths: false,
+      onwarn: (c, w, d) => warnings.push([c, w, d.linkpath]),
+    }).end(data)
+    check(t, cwd, warnings)
+  })
+
+  t.end()
+})
+
+t.test('linkpath may not use .. to escape the extraction directory', {
+  skip: isWindows && 'symlinks not fully supported',
+}, t => {
+  // a hard link is resolved relative to cwd, so its target may never use
+  // '..' at all.  A symbolic link is resolved relative to the dir it is in,
+  // so a relative target like '../foo/file.txt' is fine, as long as it does
+  // not lead out of cwd.  A drive-relative target like 'c:../x' has no '..'
+  // part until its 'c:' root is stripped off, and must not get past either.
+  const dir = t.testdir()
+  const secret = path.resolve(dir, 'secret.txt')
+  const SECRET = 'ORIGINAL DATA'
+
+  const data = makeTar([
+    {
+      path: 'hard_dotdot',
+      type: 'Link',
+      linkpath: '../secret.txt',
+    },
+    {
+      path: 'hard_drive',
+      type: 'Link',
+      linkpath: 'c:../secret.txt',
+    },
+    {
+      path: 'sym_parent',
+      type: 'SymbolicLink',
+      linkpath: '..',
+    },
+    {
+      path: 'sym_escape',
+      type: 'SymbolicLink',
+      linkpath: '../../escape',
+    },
+    {
+      path: 'sym_drive',
+      type: 'SymbolicLink',
+      linkpath: 'c:../escape',
+    },
+    {
+      path: 'foo/file.txt',
+      type: 'File',
+      size: 'hello world'.length,
+    },
+    'hello world',
+    {
+      path: 'bar/link.txt',
+      type: 'SymbolicLink',
+      linkpath: '../foo/file.txt',
+    },
+    {
+      path: 'bar/badlink.txt',
+      type: 'SymbolicLink',
+      linkpath: '../../oh/no',
+    },
+    {
+      path: 'a/link',
+      type: 'SymbolicLink',
+      linkpath: '/../a/target',
+    },
+    '',
+    '',
+  ])
+
+  const setup = leg => {
+    const cwd = path.resolve(dir, leg)
+    mkdirp.sync(cwd)
+    fs.writeFileSync(secret, SECRET)
+    return cwd
+  }
+
+  // pick out only the messages the linkpath sanitizer itself emits
+  const sanitized = warnings => warnings.filter(w =>
+    /^(linkpath |stripping .* from absolute linkpath$)/.test(w[1]))
+
+  const check = (t, cwd, warnings) => {
+    t.throws(() => fs.lstatSync(cwd + '/hard_dotdot'), { code: 'ENOENT' },
+      'no hard link made to the ".." target outside cwd')
+    t.throws(() => fs.lstatSync(cwd + '/hard_drive'), { code: 'ENOENT' },
+      'no hard link made to the drive-relative target outside cwd')
+    fs.writeFileSync(cwd + '/hard_dotdot', 'OVERWRITTEN')
+    fs.writeFileSync(cwd + '/hard_drive', 'OVERWRITTEN')
+    t.equal(fs.readFileSync(secret, 'utf8'), SECRET,
+      'the file outside the extraction target is not overwritten')
+
+    t.throws(() => fs.lstatSync(cwd + '/sym_parent'), { code: 'ENOENT' },
+      'no symlink made to the parent of cwd')
+    t.throws(() => fs.lstatSync(cwd + '/sym_escape'), { code: 'ENOENT' },
+      'no symlink made to a target outside cwd')
+    t.throws(() => fs.lstatSync(cwd + '/sym_drive'), { code: 'ENOENT' },
+      'no symlink made to a drive-relative target outside cwd')
+    t.throws(() => fs.lstatSync(cwd + '/bar/badlink.txt'), { code: 'ENOENT' },
+      'no symlink made to a target outside cwd from a subdir')
+
+    t.equal(fs.lstatSync(cwd + '/bar/link.txt').isSymbolicLink(), true,
+      'valid relative symlink with .. is extracted')
+    t.equal(fs.readlinkSync(cwd + '/bar/link.txt'), '../foo/file.txt')
+    t.equal(fs.readFileSync(cwd + '/bar/link.txt', 'utf8'), 'hello world')
+
+    t.equal(fs.readlinkSync(cwd + '/a/link'), '../a/target',
+      'absolute symlink with .. has its root stripped')
+
+    // a hard link target is resolved against the cwd, so the drive-relative
+    // one is refused for its '..' part, like any other hard link target
+    // with a '..' in it (see GHSA-qffp-2rhf-9h96 above).
+    t.strictSame(sanitized(warnings), [
+      ['TAR_ENTRY_ERROR', 'linkpath contains \'..\'', '../secret.txt'],
+      ['TAR_ENTRY_ERROR', 'linkpath contains \'..\'', 'c:../secret.txt'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', '..'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+        '../../escape'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+        'c:../escape'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+        '../../oh/no'],
+      ['TAR_ENTRY_INFO', 'stripping / from absolute linkpath',
+        '/../a/target'],
+    ], 'each unsafe linkpath is warned about')
+    t.end()
+  }
+
+  t.test('async', t => {
+    const cwd = setup('async')
+    const warnings = []
+    new Unpack({
+      cwd,
+      onwarn: (c, w, d) => warnings.push([c, w, d.linkpath]),
+    }).on('close', () => check(t, cwd, warnings)).end(data)
+  })
+
+  t.test('sync', t => {
+    const cwd = setup('sync')
+    const warnings = []
+    new UnpackSync({
+      cwd,
+      onwarn: (c, w, d) => warnings.push([c, w, d.linkpath]),
+    }).end(data)
+    check(t, cwd, warnings)
+  })
+
+  t.test('preservePaths leaves the linkpath alone', t => {
+    // opting out has to keep working: with preservePaths the linkpath is
+    // used exactly as the archive spelled it
+    const cwd = setup('preserve')
+    const warnings = []
+    new UnpackSync({
+      cwd,
+      preservePaths: true,
+      onwarn: (c, w, d) => warnings.push([c, w, d.linkpath]),
+    }).end(data)
+    t.equal(fs.readlinkSync(cwd + '/sym_escape'), '../../escape',
+      'the ".." symbolic link target is preserved')
+    t.equal(fs.readlinkSync(cwd + '/sym_drive'), 'c:../escape',
+      'the drive-relative symbolic link target is preserved')
+    t.equal(fs.readlinkSync(cwd + '/a/link'), '/../a/target',
+      'the absolute symbolic link target is preserved')
+    t.strictSame(sanitized(warnings), [], 'no linkpath warnings')
+    t.end()
+  })
+
+  t.end()
+})
+
+t.test('valid relative symlink with .. should be extracted', async t => {
+  const extract = require('../lib/extract.js')
+
+  const makeLinkTar = () => {
+    // foo/file.txt (regular file)
+    // bar/link.txt -> ../foo/file.txt (valid relative symlink)
+    const chunks = []
+
+    const fooDirHeader = Buffer.alloc(512)
+    new Header({
+      path: 'foo/',
+      type: 'Directory',
+      mode: 0o755,
+    }).encode(fooDirHeader, 0)
+    chunks.push(fooDirHeader)
+
+    const fileContent = 'hello world'
+    const fileHeader = Buffer.alloc(512)
+    new Header({
+      path: 'foo/file.txt',
+      type: 'File',
+      mode: 0o644,
+      size: fileContent.length,
+    }).encode(fileHeader, 0)
+    chunks.push(fileHeader)
+
+    const contentBuf = Buffer.alloc(512)
+    contentBuf.write(fileContent)
+    chunks.push(contentBuf)
+
+    const barDirHeader = Buffer.alloc(512)
+    new Header({
+      path: 'bar/',
+      type: 'Directory',
+      mode: 0o755,
+    }).encode(barDirHeader, 0)
+    chunks.push(barDirHeader)
+
+    const symlinkHeader = Buffer.alloc(512)
+    new Header({
+      path: 'bar/link.txt',
+      type: 'SymbolicLink',
+      linkpath: '../foo/file.txt',
+    }).encode(symlinkHeader, 0)
+    chunks.push(symlinkHeader)
+
+    const escapedSymlinkHeader = Buffer.alloc(512)
+    new Header({
+      path: 'bar/badlink.txt',
+      type: 'SymbolicLink',
+      linkpath: '../../oh/no',
+    }).encode(escapedSymlinkHeader)
+    chunks.push(escapedSymlinkHeader)
+
+    chunks.push(Buffer.alloc(1024))
+
+    return Buffer.concat(chunks)
+  }
+
+  const dir = t.testdir({
+    'test.tar': makeLinkTar(),
+  })
+
+  const warnings = []
+
+  await extract({
+    cwd: dir,
+    file: dir + '/test.tar',
+    onwarn: (c, m) => warnings.push([c, m]),
+  })
+
+  t.ok(fs.lstatSync(dir + '/foo/file.txt').isFile())
+  t.ok(fs.lstatSync(dir + '/bar/link.txt').isSymbolicLink())
+  // windows stores the target of a symlink with \ separators
+  t.equal(normPath(fs.readlinkSync(dir + '/bar/link.txt')), '../foo/file.txt')
+  t.equal(
+    fs.readFileSync(dir + '/bar/link.txt', 'utf8'),
+    'hello world'
+  )
+  t.throws(() => fs.statSync(dir + '/bar/badlink.txt'))
+  t.match(warnings, [
+    ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory'],
+  ])
+})
+
+t.test('GHSA-8qq5-rm4j-mr97 drive and UNC rooted linkpaths on windows', t => {
+  // on windows, an absolute linkpath may also start with a drive letter or
+  // a UNC host and share, and those roots have to come off as well.
+  if (process.platform !== 'win32') {
+    process.env.TESTING_TAR_FAKE_PLATFORM = 'win32'
+    t.teardown(() => {
+      delete process.env.TESTING_TAR_FAKE_PLATFORM
+    })
+  }
+  const Unpack = t.mock('../lib/unpack.js', {
+    path: {
+      ...path.win32,
+      win32: path.win32,
+      posix: path.posix,
+    },
+  })
+  const UnpackSync = Unpack.Sync
+
+  const data = makeTar([
+    {
+      type: 'File',
+      path: 'target',
+      size: 1,
+    },
+    't',
+    {
+      type: 'Link',
+      path: 'c-abs',
+      linkpath: 'C:\\target',
+    },
+    {
+      type: 'Link',
+      path: 'unc-abs',
+      linkpath: '\\\\host\\share\\target',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'sym-abs',
+      linkpath: 'D:\\outside\\target',
+    },
+    '',
+    '',
+  ])
+
+  const check = (cwd, warnings, t) => {
+    t.strictSame(warnings.filter(w => /absolute linkpath$/.test(w[1])), [
+      ['TAR_ENTRY_INFO', 'stripping C:/ from absolute linkpath', 'C:/target'],
+      ['TAR_ENTRY_INFO', 'stripping // from absolute linkpath',
+        '//host/share/target'],
+      ['TAR_ENTRY_INFO', 'stripping D:/ from absolute linkpath',
+        'D:/outside/target'],
+    ])
+    // the drive-rooted hard link is resolved inside the cwd
+    t.equal(fs.readFileSync(`${cwd}/c-abs`, 'utf8'), 't')
+    // there is no host/share/target in the cwd to link to
+    t.throws(() => fs.lstatSync(`${cwd}/unc-abs`), { code: 'ENOENT' })
+    t.equal(normPath(fs.readlinkSync(`${cwd}/sym-abs`)), 'outside/target',
+      'drive root stripped off of the symlink target')
+    t.end()
+  }
+
+  t.test('async', t => {
+    const warnings = []
+    const cwd = t.testdir()
+    new Unpack({
+      cwd,
+      onwarn: (c, w, { linkpath }) => warnings.push([c, w, linkpath]),
+    })
+      .on('close', () => check(cwd, warnings, t))
+      .end(data)
+  })
+
+  t.test('sync', t => {
+    const warnings = []
+    const cwd = t.testdir()
+    new UnpackSync({
+      cwd,
+      onwarn: (c, w, { linkpath }) => warnings.push([c, w, linkpath]),
+    }).end(data)
+    check(cwd, warnings, t)
+  })
+
+  t.end()
 })
