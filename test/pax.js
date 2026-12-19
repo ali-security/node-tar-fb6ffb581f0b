@@ -311,3 +311,123 @@ t.test('no negative size', t => {
   })
   t.end()
 })
+
+t.test('string fields stay string', t => {
+  t.same(
+    Pax.parse(
+      '14 path=12345\n18 linkpath=54321\n13 WAT=12345\n15 ctime=12345\n',
+    ),
+    {
+      atime: null,
+      charset: null,
+      comment: null,
+      ctime: new Date('1970-01-01T03:25:45.000Z'),
+      gid: null,
+      gname: null,
+      linkpath: '54321',
+      mtime: null,
+      path: '12345',
+      size: null,
+      uid: null,
+      uname: null,
+      dev: null,
+      ino: null,
+      nlink: null,
+      global: false,
+    },
+  )
+  t.end()
+})
+
+// CVE-2026-59871: pax values are typed by their key, never by the shape of
+// the value.  t.same is a loose compare (12345 == '12345'), so check types.
+const paxRecord = (k, v) => {
+  const s = ' ' + k + '=' + v + '\n'
+  let len = s.length + 1
+  while (String(len).length + s.length !== len) {
+    len++
+  }
+  return len + s
+}
+
+t.test('numeric-looking string fields are not coerced', t => {
+  const parsed = Pax.parse(
+    '14 path=12345\n18 linkpath=54321\n13 WAT=12345\n15 ctime=12345\n',
+    null, false)
+  t.equal(parsed.path, '12345')
+  t.equal(typeof parsed.path, 'string')
+  t.equal(parsed.linkpath, '54321')
+  t.equal(typeof parsed.linkpath, 'string')
+  t.type(parsed.ctime, Date)
+  t.equal(parsed.ctime.getTime(), 12345000)
+  t.notOk('WAT' in parsed)
+  t.end()
+})
+
+t.test('every pax key gets its own type', t => {
+  const body = [
+    ['path', '12345'],
+    ['linkpath', '54321'],
+    ['type', '0'],
+    ['charset', '8'],
+    ['comment', '42'],
+    ['gname', '100'],
+    ['uname', '1000'],
+    ['atime', '1'],
+    ['mtime', '2'],
+    ['ctime', '3'],
+    ['size', '99'],
+    ['gid', '20'],
+    ['uid', '501'],
+    ['SCHILY.dev', '7'],
+    ['SCHILY.ino', '8'],
+    ['SCHILY.nlink', '9'],
+    ['mode', '420'],
+    ['WAT', '12345'],
+    ['LIBARCHIVE.creationtime', '4'],
+  ].map(([k, v]) => paxRecord(k, v)).join('')
+
+  // merging into an existing extended header object exposes every
+  // parsed key, including the ones the Pax constructor does not keep
+  const ex = Object.create(null)
+  const parsed = Pax.parse(body, ex, false)
+  t.strictSame(Object.assign({}, ex), {
+    path: '12345',
+    linkpath: '54321',
+    type: '0',
+    charset: '8',
+    comment: '42',
+    gname: '100',
+    uname: '1000',
+    atime: new Date(1000),
+    mtime: new Date(2000),
+    ctime: new Date(3000),
+    size: 99,
+    gid: 20,
+    uid: 501,
+    dev: 7,
+    ino: 8,
+    nlink: 9,
+    mode: 420,
+  })
+
+  t.strictSame(Object.assign({}, parsed), {
+    atime: new Date(1000),
+    charset: '8',
+    comment: '42',
+    ctime: new Date(3000),
+    gid: 20,
+    gname: '100',
+    linkpath: '54321',
+    mtime: new Date(2000),
+    path: '12345',
+    size: 99,
+    uid: 501,
+    uname: '1000',
+    dev: 7,
+    ino: 8,
+    nlink: 9,
+    global: false,
+  })
+  t.end()
+})

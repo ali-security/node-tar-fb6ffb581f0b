@@ -8,6 +8,7 @@ const t = require('tap')
 const { Minipass } = require('minipass')
 
 const makeTar = require('./make-tar.js')
+const Pax = require('../lib/pax.js')
 const Header = require('../lib/header.js')
 const z = require('minizlib')
 const fs = require('fs')
@@ -3771,5 +3772,135 @@ t.test('CVE-2026-31802 rooted symlink linkpath escape', t => {
     t.end()
   })
 
+  t.end()
+})
+
+// Helper for 'numeric pax/entry name discernment' test:
+// A PAX header entry with a numeric-looking path (e.g. "12345") must be
+// extracted as a file named "12345", not crash or skip, in strict and non-strict.
+const makePaxNameData = (paxName, entryName) => {
+  const paxHeader = new Pax({ path: paxName, size: '12345\n'.length }, false)
+  const paxData = paxHeader.encode()
+  return makeTar([
+    paxData,
+    {
+      type: 'File',
+      path: entryName,
+      mode: 0o755,
+      ctime: new Date('2000-01-01T00:00:00.000Z'),
+      mtime: new Date('2000-01-01T00:00:00.000Z'),
+      size: '12345\n'.length,
+    },
+    '12345\n',
+    '',
+    '',
+  ])
+}
+
+for (const strict of [true, false]) {
+  for (const paxName of ['12345', 'abcde']) {
+    for (const entryName of ['12345', 'abcde']) {
+      const label = `numeric pax/entry name discernment strict=${strict} paxName=${paxName} entryName=${entryName}`
+      const data = makePaxNameData(paxName, entryName)
+
+      t.test(label + ' sync', t => {
+        const cwd = t.testdir({})
+        new UnpackSync({ strict, cwd }).end(data)
+        t.equal(fs.readFileSync(cwd + '/' + paxName, 'utf8'), '12345\n')
+        t.end()
+      })
+
+      t.test(label + ' async', t => {
+        const cwd = t.testdir({})
+        new Unpack({ strict, cwd }).on('end', () => {
+          t.equal(fs.readFileSync(cwd + '/' + paxName, 'utf8'), '12345\n')
+          t.end()
+        }).end(data)
+      })
+    }
+  }
+}
+
+// CVE-2026-59871: numeric-looking pax path/linkpath values must stay strings
+// for every entry type, not only File.  A Number path or linkpath throws a
+// TypeError out of the path checks (path.split, stripAbsolutePath, ...).
+t.test('numeric pax path/linkpath on non-File entries', t => {
+  const paxData = obj => new Pax(obj, false).encode()
+  const cases = {
+    Directory: makeTar([
+      paxData({ path: '12345' }),
+      { type: 'Directory', path: 'abcde/', mode: 0o755 },
+      '',
+      '',
+    ]),
+    SymbolicLink: makeTar([
+      paxData({ path: 'sym', linkpath: '12345' }),
+      // the pax linkpath overrides this placeholder
+      { type: 'SymbolicLink', path: 'sym', linkpath: 'placeholder' },
+      '',
+      '',
+    ]),
+    Link: makeTar([
+      { type: 'File', path: '12345', size: '12345\n'.length },
+      '12345\n',
+      paxData({ path: 'hard', linkpath: '12345' }),
+      // the pax linkpath overrides this placeholder
+      { type: 'Link', path: 'hard', linkpath: 'placeholder' },
+      '',
+      '',
+    ]),
+  }
+
+  const check = (t, type, cwd, warnings) => {
+    t.strictSame(warnings, [], 'no warnings')
+    switch (type) {
+      case 'Directory':
+        t.ok(fs.statSync(path.resolve(cwd, '12345')).isDirectory(),
+          'numeric pax path directory created')
+        break
+      case 'SymbolicLink': {
+        const sym = path.resolve(cwd, 'sym')
+        t.ok(fs.lstatSync(sym).isSymbolicLink(), 'symlink created')
+        t.equal(normPath(fs.readlinkSync(sym)), '12345',
+          'numeric pax linkpath used as symlink target')
+        break
+      }
+      case 'Link':
+        t.equal(fs.readFileSync(path.resolve(cwd, 'hard'), 'utf8'), '12345\n',
+          'hardlink to numeric pax linkpath created')
+        break
+    }
+  }
+
+  for (const type of Object.keys(cases)) {
+    const data = cases[type]
+    t.test(type, t => {
+      t.test('sync', t => {
+        const cwd = t.testdir({})
+        const warnings = []
+        new UnpackSync({
+          strict: true,
+          cwd,
+          onwarn: (c, w) => warnings.push(w),
+        }).end(data)
+        check(t, type, cwd, warnings)
+        t.end()
+      })
+
+      t.test('async', t => {
+        const cwd = t.testdir({})
+        const warnings = []
+        new Unpack({
+          strict: true,
+          cwd,
+          onwarn: (c, w) => warnings.push(w),
+        }).on('close', () => {
+          check(t, type, cwd, warnings)
+          t.end()
+        }).end(data)
+      })
+      t.end()
+    })
+  }
   t.end()
 })
