@@ -3538,3 +3538,126 @@ t.test('recognize C:.. as a dot linkpath part', t => {
 
   t.end()
 })
+
+t.test('GHSA-qffp-2rhf-9h96 drive-relative .. escape', t => {
+  // drive-relative paths like `C:../target` get their root stripped off,
+  // leaving `../target`, so they must be rejected like any other '..' path.
+  const data = makeTar([
+    {
+      type: 'File',
+      path: 'target',
+      size: 1,
+    },
+    't',
+    {
+      type: 'Link',
+      path: 'c-hard',
+      linkpath: 'C:../target',
+    },
+    {
+      type: 'Link',
+      path: 'x-hard',
+      linkpath: 'x:..\\target',
+    },
+    {
+      type: 'Link',
+      path: 'ok-hard',
+      linkpath: 'target',
+    },
+    {
+      type: 'File',
+      path: 'C:../escape',
+      size: 1,
+    },
+    'e',
+    {
+      type: 'File',
+      path: 'c:..\\escape-bs',
+      size: 1,
+    },
+    'b',
+    {
+      type: 'File',
+      path: 'C:foo',
+      size: 1,
+    },
+    'f',
+    {
+      type: 'SymbolicLink',
+      path: 'sym',
+      linkpath: 'c:..\\foo\\bar',
+    },
+    '',
+    '',
+  ])
+
+  const setup = t => {
+    const dir = t.testdir({ target: 'ORIGINAL DATA', out: {} })
+    const out = path.resolve(dir, 'out')
+    return { dir, out }
+  }
+
+  const onwarn = warnings => (c, w, { entry }) =>
+    warnings.push([c, w, entry.path.replace(/\\/g, '/')])
+
+  const check = (t, dir, out, warnings) => {
+    t.strictSame(warnings, [
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'c-hard'],
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'x-hard'],
+      ['TAR_ENTRY_ERROR', "path contains '..'", 'C:../escape'],
+      ['TAR_ENTRY_ERROR', "path contains '..'", 'c:../escape-bs'],
+      ['TAR_ENTRY_INFO', 'stripping C: from absolute path', 'foo'],
+    ])
+
+    // the drive-relative hardlinks were not created
+    t.throws(() => fs.lstatSync(path.resolve(out, 'c-hard')))
+    t.throws(() => fs.lstatSync(path.resolve(out, 'x-hard')))
+    // writing to the extracted entry location must not reach the target
+    fs.writeFileSync(path.resolve(out, 'c-hard'), 'OVERWRITTEN')
+    fs.writeFileSync(path.resolve(out, 'x-hard'), 'OVERWRITTEN')
+    t.equal(fs.readFileSync(path.resolve(dir, 'target'), 'utf8'),
+      'ORIGINAL DATA')
+
+    // the drive-relative files were not written anywhere
+    t.throws(() => fs.lstatSync(path.resolve(dir, 'escape')))
+    t.throws(() => fs.lstatSync(path.resolve(dir, 'escape-bs')))
+    t.strictSame(fs.readdirSync(out).sort(), [
+      'c-hard',
+      'foo',
+      'ok-hard',
+      'sym',
+      'target',
+      'x-hard',
+    ])
+
+    // drive-relative paths without .. still get their root stripped
+    t.equal(fs.readFileSync(path.resolve(out, 'foo'), 'utf8'), 'f')
+    // hardlinks without .. are still extracted
+    t.equal(fs.readFileSync(path.resolve(out, 'ok-hard'), 'utf8'), 't')
+    // symlinks with .. in the linkpath are still allowed
+    t.ok(fs.lstatSync(path.resolve(out, 'sym')).isSymbolicLink(),
+      'symlink created')
+    t.end()
+  }
+
+  t.test('async', t => {
+    const { dir, out } = setup(t)
+    const warnings = []
+    new Unpack({
+      cwd: out,
+      onwarn: onwarn(warnings),
+    }).on('close', () => check(t, dir, out, warnings)).end(data)
+  })
+
+  t.test('sync', t => {
+    const { dir, out } = setup(t)
+    const warnings = []
+    new UnpackSync({
+      cwd: out,
+      onwarn: onwarn(warnings),
+    }).end(data)
+    check(t, dir, out, warnings)
+  })
+
+  t.end()
+})
