@@ -222,3 +222,44 @@ t.test('entry without mode', t => {
 
   t.end()
 })
+
+t.test('pending extended headers apply to file entries only', t => {
+  const ex = { size: 1024, uid: 1, path: 'ex-path', linkpath: 'ex-link' }
+  const gex = {
+    size: 512,
+    uid: 2,
+    gid: 3,
+    path: 'gex-path',
+    linkpath: 'gex-link',
+    global: true,
+  }
+
+  const meta = new Header({
+    path: 'PaxHeader/foo.txt',
+    size: 23,
+    type: 'ExtendedHeader',
+  })
+  meta.encode()
+  const m = new ReadEntry(new Header(meta.block), ex, gex)
+  t.equal(m.meta, true)
+  t.equal(m.size, 23, 'meta entry keeps its own size')
+  t.equal(m.path, 'PaxHeader/foo.txt', 'meta entry keeps its own path')
+  t.not(m.uid, 1, 'meta entry does not take a local value')
+  t.not(m.gid, 3, 'meta entry does not take a global value')
+
+  const file = new Header({ path: 'foo.txt', size: 100, type: 'File' })
+  file.encode()
+  const f = new ReadEntry(new Header(file.block), { uid: 1 }, gex)
+  t.equal(f.size, 100, 'size comes from the header, not from gex')
+  t.equal(f.uid, 1, 'local value wins over global value')
+  t.equal(f.gid, 3, 'global value applies')
+  t.equal(f.path, 'foo.txt', 'global path is ignored')
+  t.equal(f.linkpath, '', 'global linkpath is ignored')
+  t.equal(f.global, undefined, 'the global flag is not slurped')
+
+  const f2 = new ReadEntry(new Header(file.block), ex, gex)
+  t.equal(f2.size, 100, 'size comes from the header, not from ex')
+  t.equal(f2.path, 'ex-path', 'local path applies')
+  t.equal(f2.linkpath, 'ex-link', 'local linkpath applies')
+  t.end()
+})
