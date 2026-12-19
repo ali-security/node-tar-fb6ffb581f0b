@@ -454,3 +454,115 @@ t.test('max decompression ratio', async t => {
 
   t.end()
 })
+
+t.test('files filter looks at each parent directory', t => {
+  const filter = x({}, ['x', '/abs/dir', 'p//q']).filter
+  t.equal(filter('x/y', {}), true)
+  const deep = 'a/'.repeat(150) + 'b'
+  t.equal(filter('x/' + deep, {}), true)
+  t.equal(filter('/abs/dir/' + deep, {}), true)
+  t.equal(filter('y/' + deep, {}), false)
+  t.equal(filter('/abs/' + deep, {}), false)
+  t.equal(filter('p//q/r', {}), true)
+  t.equal(filter('p/q/r', {}), false)
+  t.end()
+})
+
+t.test('files filter of a very long path is fast', t => {
+  const filter = x({}, ['x']).filter
+  const long = 'a/'.repeat(500000)
+  t.equal(filter('x/' + long + 'b', {}), true)
+  t.equal(filter('y/' + long + 'b', {}), false)
+  t.equal(filter('/x/' + long + 'b', {}), false)
+  t.end()
+})
+
+t.test('files filter of a GNU long path with 100000 segments', t => {
+  const dir = t.testdir({})
+  // far deeper than the call stack can recurse, well under maxMetaEntrySize
+  const deepPath = 'x/'.repeat(99999) + 'x'
+  const size = Buffer.byteLength(deepPath)
+  const body = Buffer.alloc(512 * Math.ceil(size / 512))
+  body.write(deepPath)
+  // the NextFileHasLongPath ('L') meta entry body sets the next entry's path
+  const data = makeTar([
+    { path: '././@LongLink', type: 'NextFileHasLongPath', size },
+    body,
+    { path: 'placeholder', type: 'File', size: 0 },
+    { path: 'some/dir/', type: 'Directory', mode: 0o755 },
+    { path: 'some/dir/a/b/c.txt', type: 'File', size: 0, mode: 0o644 },
+    { path: 'other/file.txt', type: 'File', size: 0, mode: 0o644 },
+    '',
+    '',
+  ])
+
+  const ignored = []
+  const u = x({ cwd: dir }, ['some/dir'])
+  u.on('ignoredEntry', e => ignored.push(e.path))
+  u.on('close', () => {
+    t.equal(ignored.length, 2, 'two entries ignored')
+    t.equal(ignored[0].length, deepPath.length, 'long path applied to entry')
+    t.ok(ignored[0] === deepPath, 'deep unmatched path filtered out')
+    t.equal(ignored[1], 'other/file.txt', 'unselected sibling filtered out')
+    t.same(fs.readdirSync(dir), ['some'], 'only the selected tree extracted')
+    t.ok(fs.statSync(path.resolve(dir, 'some/dir/a/b/c.txt')).isFile(),
+      'selected dir children still extracted after the deep entry')
+    t.end()
+  })
+  try {
+    u.end(data)
+  } catch (er) {
+    t.fail('extraction threw: ' + er.name + ': ' + er.message)
+    t.end()
+  }
+})
+
+t.test('GHSA-r292-9mhp-454m: deep path does not overflow stack', t => {
+  const dir = t.testdir({})
+
+  // A plain ustar header can only carry ~255 bytes of path, so keep the
+  // segments short enough that the whole path survives the encoding.
+  const deepPath = Array.from({ length: 45 }, (_, i) => 'x' + i).join('/')
+  const data = makeTar([
+    { path: deepPath, type: 'File', size: 0 },
+    '',
+    '',
+  ])
+
+  const ignored = []
+  // Pass a files filter that does NOT include deepPath, so the filter
+  // looks at every parent directory of it.
+  const u = x(
+    { cwd: dir },
+    ['some/other/path'],
+  )
+  u.on('ignoredEntry', e => ignored.push(e.path))
+  u.on('error', er => {
+    throw er
+  })
+  u.on('close', () => {
+    // deepPath was not in the files list, nothing extracted
+    t.same(fs.readdirSync(dir), [], 'no files extracted for unmatched deep path')
+    t.same(ignored, [deepPath], 'full deep path reached the filter')
+    t.end()
+  })
+  u.end(data)
+})
+
+t.test('CVE-2026-73566: files filter bounds mapHas recursion', t => {
+  const dir = path.resolve(extractdir, 'cve-2026-73566-filter')
+  const deepPath = 'x/'.repeat(99999) + 'x'
+  const u = x({ cwd: dir }, ['some/other/path'])
+  let ret
+  t.doesNotThrow(() => {
+    ret = u.filter(deepPath, {})
+  }, 'deep path does not overflow the stack')
+  t.equal(ret, false, 'deep unmatched path is not selected')
+
+  const within = x({ cwd: dir }, ['some/dir'])
+  t.equal(within.filter('some/dir' + '/y'.repeat(99), {}), true,
+    '99 levels below a selected dir is selected')
+  t.equal(within.filter('some/other', {}), false,
+    'unselected shallow path is not selected')
+  t.end()
+})

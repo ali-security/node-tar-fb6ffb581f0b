@@ -1,6 +1,8 @@
 'use strict'
 const t = require('tap')
 const list = require('../lib/list.js')
+const Pax = require('../lib/pax.js')
+const makeTar = require('./make-tar.js')
 const path = require('path')
 const fs = require('fs')
 const mutateFS = require('mutate-fs')
@@ -225,5 +227,140 @@ t.test('noResume option', t => {
     noResume: true,
   }))
 
+  t.end()
+})
+
+t.test('files filter looks at each parent directory', t => {
+  const filter = list({}, ['x', '/abs/dir', 'p//q']).filter
+  t.equal(filter('x/y', {}), true)
+  const deep = 'a/'.repeat(150) + 'b'
+  t.equal(filter('x/' + deep, {}), true)
+  t.equal(filter('/abs/dir/' + deep, {}), true)
+  t.equal(filter('y/' + deep, {}), false)
+  t.equal(filter('/abs/' + deep, {}), false)
+  t.equal(filter('p//q/r', {}), true)
+  t.equal(filter('p/q/r', {}), false)
+
+  const data = makeTar([
+    new Pax({ path: 'x/' + deep }, false).encode(),
+    { path: 'f', type: 'File', size: 4 },
+    'deep',
+    new Pax({ path: 'y/' + deep }, false).encode(),
+    { path: 'g', type: 'File', size: 0 },
+    '',
+    '',
+  ])
+  const found = []
+  const onentry = entry => found.push(entry.path)
+  list({ sync: true, onentry }, ['x']).end(data)
+  const p = list({ onentry }, ['x'])
+  p.on('end', () => {
+    t.same(found, ['x/' + deep, 'x/' + deep])
+    t.end()
+  })
+  p.end(data)
+})
+
+t.test('files filter of a very long path is fast', t => {
+  const filter = list({}, ['x']).filter
+  const long = 'a/'.repeat(500000)
+  t.equal(filter('x/' + long + 'b', {}), true)
+  t.equal(filter('y/' + long + 'b', {}), false)
+  t.equal(filter('/x/' + long + 'b', {}), false)
+  t.end()
+})
+
+t.test('files filter of a GNU long path with 100000 segments', t => {
+  // far deeper than the call stack can recurse, well under maxMetaEntrySize
+  const deepPath = 'x/'.repeat(99999) + 'x'
+  const selectedDeep = 'some/dir/' + 'y/'.repeat(99999) + 'z'
+  // the NextFileHasLongPath ('L') meta entry body sets the next entry's path
+  const longPath = p => {
+    const size = Buffer.byteLength(p)
+    const body = Buffer.alloc(512 * Math.ceil(size / 512))
+    body.write(p)
+    return [{ path: '././@LongLink', type: 'NextFileHasLongPath', size }, body]
+  }
+  const data = makeTar([
+    ...longPath(deepPath),
+    { path: 'placeholder', type: 'File', size: 0 },
+    { path: 'some/dir/', type: 'Directory' },
+    ...longPath(selectedDeep),
+    { path: 'placeholder', type: 'File', size: 0 },
+    { path: 'some/dir/a/b/c.txt', type: 'File', size: 0 },
+    { path: 'other/file.txt', type: 'File', size: 0 },
+    '',
+    '',
+  ])
+
+  const listed = []
+  const ignored = []
+  const p = list({ onentry: e => listed.push(e.path) }, ['some/dir'])
+  p.on('ignoredEntry', e => ignored.push(e.path))
+  p.on('end', () => {
+    t.equal(ignored.length, 2, 'two entries ignored')
+    t.equal(ignored[0].length, deepPath.length, 'long path applied to entry')
+    t.ok(ignored[0] === deepPath, 'deep unmatched path filtered out')
+    t.equal(ignored[1], 'other/file.txt', 'unselected sibling filtered out')
+    t.equal(listed.length, 3, 'three entries listed')
+    t.equal(listed[0], 'some/dir/', 'selected dir listed')
+    t.ok(listed[1] === selectedDeep, 'deep path below a selected dir listed')
+    t.equal(listed[2], 'some/dir/a/b/c.txt',
+      'selected dir children still listed after the deep entries')
+    t.end()
+  })
+  try {
+    p.end(data)
+  } catch (er) {
+    t.fail('listing threw: ' + er.name + ': ' + er.message)
+    t.end()
+  }
+})
+
+t.test('GHSA-r292-9mhp-454m: deep path does not overflow stack', t => {
+  // A plain ustar header can only carry ~255 bytes of path, so keep the
+  // segments short enough that the whole path survives the encoding.
+  const deepPath = Array.from({ length: 45 }, (_, i) => 'x' + i).join('/')
+  const data = makeTar([
+    { path: deepPath, type: 'File', size: 0 },
+    '',
+    '',
+  ])
+
+  const listed = []
+  const ignored = []
+  // Pass a files filter that does NOT include deepPath, so the filter
+  // looks at every parent directory of it.
+  const p = list(
+    { onentry: e => listed.push(e.path) },
+    ['some/other/path'],
+  )
+  p.on('ignoredEntry', e => ignored.push(e.path))
+  p.on('end', () => {
+    // deepPath was not in files list; it (and its parents) should be filtered out
+    t.equal(listed.length, 0, 'no entries listed for unmatched deep path')
+    t.same(ignored, [deepPath], 'full deep path reached the filter')
+    t.end()
+  })
+  p.on('error', er => {
+    throw er
+  })
+  p.end(data)
+})
+
+t.test('CVE-2026-73566: files filter bounds mapHas recursion', t => {
+  const deepPath = 'x/'.repeat(99999) + 'x'
+  const p = list({}, ['some/other/path'])
+  let ret
+  t.doesNotThrow(() => {
+    ret = p.filter(deepPath, {})
+  }, 'deep path does not overflow the stack')
+  t.equal(ret, false, 'deep unmatched path is not selected')
+
+  const within = list({}, ['some/dir'])
+  t.equal(within.filter('some/dir' + '/y'.repeat(99), {}), true,
+    '99 levels below a selected dir is selected')
+  t.equal(within.filter('some/other', {}), false,
+    'unselected shallow path is not selected')
   t.end()
 })
