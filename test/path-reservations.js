@@ -4,9 +4,10 @@ const t = require('tap')
 if (process.platform === 'win32') {
   process.env.TESTING_TAR_FAKE_PLATFORM = 'posix'
 }
-const { reserve } = t.mock('../lib/path-reservations.js', {
+const pathReservations = t.mock('../lib/path-reservations.js', {
   path: require('path').posix,
-})()
+})
+const { reserve } = pathReservations()
 delete process.env.TESTING_TAR_FAKE_PLATFORM
 if (process.platform !== 'win32') {
   process.env.TESTING_TAR_FAKE_PLATFORM = 'win32'
@@ -176,4 +177,77 @@ t.test('on windows, everything collides with everything', t => {
   }
   t.equal(reserve(['some/path'], f1), true)
   t.equal(reserve(['other/path'], f2), false)
+})
+
+t.test('the root waits for a task below it, and the reverse', t => {
+  const { reserve } = pathReservations()
+  const log = []
+  const task = name => done => {
+    log.push(`${name} start`)
+    setTimeout(() => {
+      log.push(`${name} end`)
+      done()
+      if (name === 'after') {
+        t.strictSame(log, [
+          'below start',
+          'below end',
+          'root start',
+          'root end',
+          'after start',
+          'after end',
+        ])
+        t.end()
+      }
+    })
+  }
+  t.equal(reserve(['/a/b'], task('below')), true, 'below starts right away')
+  t.equal(reserve(['/'], task('root')), false, 'root waits for below')
+  t.equal(reserve(['/c'], task('after')), false, 'after waits for root')
+})
+
+// A path uses memory for its own parts, and not for each of its
+// parent paths. GHSA-7c32-79xj-j3jp.
+t.test('long paths with many parts use little memory', t => {
+  const { reserve } = pathReservations()
+  const path = i =>
+    Array.from({ length: 1024 }, () => `${i}`.padEnd(31, 'b')).join('/')
+  const dones = []
+  const before = process.memoryUsage().heapUsed
+  for (let i = 0; i < 16; i++) {
+    t.equal(reserve([path(i)], done => dones.push(done)), true,
+      `path ${i} starts right away`)
+  }
+  const used = process.memoryUsage().heapUsed - before
+  dones.forEach(done => done())
+  // 16 paths of 32 KiB. A string for each parent path of each one
+  // would be more than 250 MiB.
+  t.ok(used < 64 * 1024 * 1024, `${used} bytes`)
+  t.end()
+})
+
+t.test('released paths can be reserved again', t => {
+  const { reserve } = pathReservations()
+  const order = []
+  const a = done => {
+    order.push('a')
+    done()
+  }
+  const ab = done => {
+    order.push('ab')
+    done()
+  }
+  const abc = done => {
+    order.push('abc')
+    setTimeout(done)
+  }
+  const ab2 = done => {
+    order.push('ab2')
+    done()
+    t.strictSame(order, ['a', 'ab', 'abc', 'ab2'])
+    t.end()
+  }
+  t.equal(reserve(['a', 'a/b'], a), true, 'a and a/b start right away')
+  t.equal(reserve(['a/b'], ab), true, 'a/b starts again once released')
+  t.equal(reserve(['a/b/c'], abc), true, 'a/b/c starts once a/b released')
+  t.equal(reserve(['a/b'], ab2), false, 'a/b waits for a/b/c')
 })

@@ -37,3 +37,37 @@ t.test('normalize with strip slashes', t => {
   }
   t.end()
 })
+
+// A long path is not kept in the cache. GHSA-7c32-79xj-j3jp.
+t.test('a long string', t => {
+  const long1 = (cafe1 + '/').repeat(100)
+  const long2 = (cafe2 + '/').repeat(100)
+  t.equal(normalize(long1), normalize(long2))
+  t.equal(normalize(long1), 'CAFÉ/'.repeat(100))
+  t.end()
+})
+
+t.test('a long string is not cached', t => {
+  const strNormalize = String.prototype.normalize
+  let calls = 0
+  String.prototype.normalize = function (...args) {
+    calls++
+    return strNormalize.apply(this, args)
+  }
+  const count = s => {
+    calls = 0
+    normalize(s)
+    normalize(s)
+    return calls
+  }
+  let short, long
+  try {
+    short = count('s'.repeat(256))
+    long = count('l'.repeat(257))
+  } finally {
+    String.prototype.normalize = strNormalize
+  }
+  t.equal(short, 1, 'a string of 256 chars is cached')
+  t.equal(long, 2, 'a longer string is not cached')
+  t.end()
+})
